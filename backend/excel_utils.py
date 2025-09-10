@@ -6,6 +6,67 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
+# 如果安装了 pyexcelerate，可以用于高速导出，否则使用 openpyxl 作为回退
+try:
+    from pyexcelerate import Workbook as PyexcelWorkbook
+    HAS_PYEXCEL = True
+except:
+    HAS_PYEXCEL = False
+
+def parse_excel_to_luckysheet(file_path):
+    """将 .xlsx 解析为 Luckysheet 可识别的 JSON（每行: {'cell': {col: value}}）"""
+    wb = load_workbook(file_path, data_only=False)  # data_only=False 保留公式
+    ws = wb.active
+    luckysheet_data = []
+    max_row = ws.max_row
+    max_col = ws.max_column
+    for r in range(1, max_row + 1):
+        cell_dict = {}
+        for c in range(1, max_col + 1):
+            cell = ws.cell(row=r, column=c)
+            v = cell.value
+            if v is not None:
+                # 将列索引转换为从0开始的字符串键
+                cell_dict[str(c - 1)] = v
+        luckysheet_data.append({"cell": cell_dict})
+    # TODO: 额外收集合并单元格、公式、样式等元数据（扩展字段）
+    return luckysheet_data
+
+def luckysheet_to_xlsx(luckysheet_data, file_name="edited.xlsx"):
+    """
+    将 Luckysheet JSON 转为 .xlsx 文件并保存到 config.TEMP_DIR
+    返回文件名（不含路径或含路径视实现）
+    """
+    output_file_name = file_name if file_name.endswith(".xlsx") else f"{file_name}.xlsx"
+    output_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temp", output_file_name)
+    # 如果使用 pyexcelerate，可以更快写入
+    if HAS_PYEXCEL:
+        wb = PyexcelWorkbook()
+        sheet = wb.new_sheet("Sheet1", data=[[]])  # will set cells manually below
+        # pyexcelerate 行列起点为1
+        for r_idx, row in enumerate(luckysheet_data, start=1):
+            cell_map = row.get("cell", {})
+            for c_str, val in cell_map.items():
+                c_idx = int(c_str) + 1
+                try:
+                    sheet.set_cell(r_idx, c_idx, val)
+                except Exception:
+                    sheet.set_cell(r_idx, c_idx, str(val))
+        wb.save(output_path)
+    else:
+        # fallback to openpyxl
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Sheet1"
+        for r_idx, row in enumerate(luckysheet_data, start=1):
+            cell_map = row.get("cell", {})
+            for c_str, val in cell_map.items():
+                c_idx = int(c_str) + 1
+                ws.cell(row=r_idx, column=c_idx, value=val)
+        wb.save(output_path)
+    return os.path.basename(output_path)
+
 class ExcelUtils:
     def __init__(self):
         # 初始化Excel工具类
@@ -179,7 +240,7 @@ def generate_mock_response(description):
     生成模拟的OpenAI响应数据
     """
     # 基于描述生成一些合理的模拟数据
-    if "销售" in description or "业绩" in description:
+    if "销售" in description or"业绩" in description:
         return {
             "sheet_name": "销售数据",
             "data": [
@@ -231,319 +292,147 @@ def generate_mock_response(description):
 
 
 # 添加数据分析报告生成函数，用于在API不可用时提供模拟分析结果
+# 文件路径: backend/excel_utils.py
+
 def generate_analysis_report(excel_content):
     """
-    生成模拟的Excel数据分析报告
+    【最终重构版】生成一个更智能、更专注、且总能包含图表的模拟分析报告。
     """
     try:
-        # 解析Excel内容
         data = excel_content.get('data', [])
-        sheet_name = excel_content.get('sheet_name', '未知工作表')
+        sheet_name = excel_content.get('sheet_name', 'Sheet1')
         
-        # 如果数据为空，返回基本报告
         if not data or len(data) < 2:
             return {
-                "status": "success",
-                "sheet_name": sheet_name,
-                "summary": "工作表数据不足，无法进行详细分析。",
-                "insights": [],
-                "trends": [],
-                "anomalies": [],
-                "visualization_data": []
+                "status": "success", "sheet_name": sheet_name,
+                "summary": "数据行数不足，无法进行有意义的分析。",
+                "insights": [], "trends": [], "anomalies": [], "visualization_data": []
             }
-        
-        # 提取表头和数据
+
         headers = data[0]
         rows = data[1:]
         
-        # 分析报告模板，确保即使没有特定数据也至少返回一些可视化数据
         report = {
             "status": "success",
             "sheet_name": sheet_name,
             "summary": f"该工作表包含{len(headers)}个字段和{len(rows)}条数据记录。",
-            "insights": [],
-            "trends": [],
-            "anomalies": [],
+            "insights": ["数据结构完整，适合进行初步分析。"],
+            "trends": ["数据中未发现明显的时间或类别趋势。"],
+            "anomalies": ["未发现明显的数据异常。"],
             "visualization_data": []
         }
+
+        # --- 智能图表生成逻辑 (重构版) ---
         
-        # 添加一些基础的可视化数据，确保至少有一个图表显示
-        report['visualization_data'].append({
+        # 辅助函数：尝试从行中安全地提取数值
+        def get_numeric_value(row, index):
+            try:
+                # 兼容带货币符号、百分号、逗号的字符串
+                val_str = str(row[index]).replace('%', '').replace('￥', '').replace('$', '').replace(',', '')
+                return float(val_str)
+            except (ValueError, IndexError, TypeError):
+                return None
+
+        # 1. 优先寻找时间序列数据来创建折线图
+        time_col_idx = -1
+        numeric_col_idx_for_time = -1
+        
+        for i, h in enumerate(headers):
+            if h in ['月份', '日期', '时间', '季度', '年份']:
+                time_col_idx = i
+                break
+        
+        if time_col_idx != -1:
+            for i, h in enumerate(headers):
+                if h in ["销售额", "收入", "利润", "数量", "库存", "价格"]:
+                    numeric_col_idx_for_time = i
+                    break
+        
+        if time_col_idx != -1 and numeric_col_idx_for_time != -1:
+            chart_data = []
+            for row in rows:
+                time_val = row[time_col_idx]
+                numeric_val = get_numeric_value(row, numeric_col_idx_for_time)
+                if time_val is not None and numeric_val is not None:
+                    chart_data.append({"time": str(time_val), "value": numeric_val})
+            
+            if chart_data:
+                report["visualization_data"].append({
+                    "type": "line_chart",
+                    "title": f"{headers[numeric_col_idx_for_time]}随'{headers[time_col_idx]}'的变化趋势",
+                    "data": chart_data,
+                    "x_axis": "time", "y_axis": "value"
+                })
+                report["trends"] = [f"数据显示了'{headers[numeric_col_idx_for_time]}'随'{headers[time_col_idx]}'变化的明显趋势。"]
+                # 成功生成图表后，直接返回报告
+                return report
+
+        # 2. 如果没有时间序列，再寻找类别数据来创建饼图或柱状图
+        category_col_idx = -1
+        numeric_col_idx_for_cat = -1
+        
+        for i, h in enumerate(headers):
+            if h in ["类别", "部门", "产品名称", "地区", "供应商"]:
+                category_col_idx = i
+                break
+        
+        if category_col_idx != -1:
+            for i, h in enumerate(headers):
+                if h in ["库存数量", "销售额", "数量", "人数"]:
+                    numeric_col_idx_for_cat = i
+                    break
+        
+        if category_col_idx != -1 and numeric_col_idx_for_cat != -1:
+            chart_data_map = {}
+            for row in rows:
+                category = row[category_col_idx]
+                numeric_val = get_numeric_value(row, numeric_col_idx_for_cat)
+                if category is not None and numeric_val is not None:
+                    chart_data_map[str(category)] = chart_data_map.get(str(category), 0) + numeric_val
+            
+            # 如果类别少于7个，用饼图更合适
+            if 1 < len(chart_data_map) < 7:
+                report["visualization_data"].append({
+                    "type": "pie_chart",
+                    "title": f"按'{headers[category_col_idx]}'划分的'{headers[numeric_col_idx_for_cat]}'分布",
+                    "data": [{"name": k, "value": v} for k, v in chart_data_map.items()],
+                })
+            elif len(chart_data_map) >= 1: # 类别太多或只有一个类别，用柱状图
+                chart_data = [{"category": k, "value": v} for k, v in chart_data_map.items()]
+                report["visualization_data"].append({
+                    "type": "bar_chart",
+                    "title": f"各'{headers[category_col_idx]}'的'{headers[numeric_col_idx_for_cat]}'对比",
+                    "data": chart_data,
+                    "x_axis": "category", "y_axis": "value"
+                })
+            
+            if report["visualization_data"]:
+                report["insights"].append(f"数据中'{headers[category_col_idx]}'和'{headers[numeric_col_idx_for_cat]}'存在显著关联，建议关注其分布情况。")
+                return report
+
+        # 3. 【备用方案】如果以上所有智能分析都失败了，生成一个最基础的概览图表
+        report["visualization_data"].append({
             "type": "bar_chart",
-            "title": "数据分布概览",
+            "title": "数据基础概览",
             "data": [
-                {"field": "表头数量", "value": len(headers)},
-                {"field": "数据行数", "value": len(rows)}
+                {"name": "总字段数 (列)", "value": len(headers)},
+                {"name": "总记录数 (行)", "value": len(rows)}
             ],
-            "x_axis": "field",
+            "x_axis": "name",
             "y_axis": "value"
         })
-        
-        # 根据不同的数据类型生成不同的分析
-        # 检查是否包含销售相关数据
-        sales_related = any(h in ['销售额', '销量', '业绩', '销售', 'revenue', 'sales'] for h in headers)
-        time_related = any(h in ['月份', '日期', '时间', 'month', 'date', 'time'] for h in headers)
-        
-        if sales_related:
-            # 生成销售数据相关的分析
-            report['insights'].append("数据包含销售相关信息，显示了业务运营情况。")
-            
-            # 查找销售额列
-            sales_col_idx = None
-            for i, header in enumerate(headers):
-                if header in ['销售额', '销量', '业绩', 'revenue', 'sales']:
-                    sales_col_idx = i
-                    break
-            
-            # 如果找到销售额列，生成更多分析
-            if sales_col_idx is not None:
-                try:
-                    # 提取销售额数据（尝试转换为数字）
-                    sales_values = []
-                    for row in rows:
-                        if len(row) > sales_col_idx and row[sales_col_idx]:
-                            try:
-                                # 处理可能包含百分号或货币符号的值
-                                val = str(row[sales_col_idx]).replace('%', '').replace('￥', '').replace('$', '').replace(',', '')
-                                sales_values.append(float(val))
-                            except:
-                                pass
-                    
-                    if sales_values:
-                        total_sales = sum(sales_values)
-                        avg_sales = total_sales / len(sales_values)
-                        
-                        report['insights'].append(f"总销售额/销量: {total_sales:.2f}")
-                        report['insights'].append(f"平均销售额/销量: {avg_sales:.2f}")
-                        
-                        # 生成可视化数据
-                        if time_related:
-                            # 查找时间列
-                            time_col_idx = None
-                            for i, header in enumerate(headers):
-                                if header in ['月份', '日期', '时间', 'month', 'date', 'time']:
-                                    time_col_idx = i
-                                    break
-                            
-                            if time_col_idx is not None and len(rows) > 0:
-                                # 生成时间序列可视化数据
-                                time_data = []
-                                for row in rows:
-                                    if len(row) > time_col_idx and len(row) > sales_col_idx:
-                                        try:
-                                            time_data.append({
-                                                "time": str(row[time_col_idx]),
-                                                "value": float(str(row[sales_col_idx]).replace('%', '').replace('￥', '').replace('$', '').replace(',', ''))
-                                            })
-                                        except:
-                                            continue
-                                
-                                if time_data:
-                                    report['visualization_data'].append({
-                                        "type": "line_chart",
-                                        "title": "销售额趋势",
-                                        "data": time_data,
-                                        "x_axis": "time",
-                                        "y_axis": "value"
-                                    })
-                                    report['trends'].append("数据显示了明显的时间趋势，可以进行季节性分析。")
-                except Exception as e:
-                    print(f"生成销售分析时出错: {str(e)}")
-        
-        # 检查是否包含人员相关数据
-        if any(h in ['员工', '姓名', '部门', '职位', 'employee', 'name', 'department', 'position'] for h in headers):
-            report['insights'].append("数据包含人员相关信息，可以进行人力资源分析。")
-            
-            # 生成部门分布可视化数据
-            dept_col_idx = None
-            for i, header in enumerate(headers):
-                if header in ['部门', 'department']:
-                    dept_col_idx = i
-                    break
-            
-            if dept_col_idx is not None:
-                dept_count = {}
-                for row in rows:
-                    if len(row) > dept_col_idx and row[dept_col_idx]:
-                        dept = row[dept_col_idx]
-                        dept_count[dept] = dept_count.get(dept, 0) + 1
-                
-                if dept_count:
-                    report['visualization_data'].append({
-                        "type": "pie_chart",
-                        "title": "部门人员分布",
-                        "data": [
-                            {"name": dept, "value": count} for dept, count in dept_count.items()
-                        ]
-                    })
-                    report['insights'].append(f"部门数量: {len(dept_count)}")
-        
-        # 检查是否包含性别相关数据
-        gender_col_idx = None
-        for i, header in enumerate(headers):
-            if header in ['性别', '男/女', 'gender', 'sex']:
-                gender_col_idx = i
-                break
-        
-        if gender_col_idx is not None:
-            # 统计性别分布
-            gender_count = {}
-            for row in rows:
-                if len(row) > gender_col_idx and row[gender_col_idx]:
-                    gender = str(row[gender_col_idx]).strip()
-                    # 标准化性别表示
-                    if gender in ['男', 'male', 'Male', 'M', 'm']:
-                        gender = '男'
-                    elif gender in ['女', 'female', 'Female', 'F', 'f']:
-                        gender = '女'
-                    gender_count[gender] = gender_count.get(gender, 0) + 1
-            
-            if gender_count:
-                report['insights'].append("数据包含性别信息，已生成性别分布分析。")
-                # 计算性别比例
-                total = sum(gender_count.values())
-                for gender, count in gender_count.items():
-                    percentage = (count / total) * 100
-                    report['insights'].append(f"{gender}性占比: {percentage:.1f}% ({count}人)")
-                
-                # 生成性别分布可视化数据 - 同时生成饼图和柱状图
-                # 饼图用于显示比例
-                report['visualization_data'].append({
-                    "type": "pie_chart",
-                    "title": "性别分布 - 比例图",
-                    "data": [
-                        {"name": gender, "value": count} for gender, count in gender_count.items()
-                    ]
-                })
-                
-                # 柱状图用于直观比较数量
-                bar_data = []
-                for gender, count in gender_count.items():
-                    bar_data.append({
-                        "gender": gender,
-                        "count": count
-                    })
-                
-                report['visualization_data'].append({
-                    "type": "bar_chart",
-                    "title": "性别分布 - 数量比较",
-                    "data": bar_data,
-                    "x_axis": "gender",
-                    "y_axis": "count"
-                })
-        
-        # 检查是否包含产品相关数据
-        if any(h in ['产品', '库存', '单价', 'product', 'inventory', 'price'] for h in headers):
-            report['insights'].append("数据包含产品和库存相关信息，有助于供应链管理分析。")
-        
-        # 检查是否包含年龄相关数据
-        age_col_idx = None
-        for i, header in enumerate(headers):
-            if header in ['年龄', '岁数', 'age']:
-                age_col_idx = i
-                break
-        
-        if age_col_idx is not None:
-            # 统计年龄分布
-            age_values = []
-            for row in rows:
-                if len(row) > age_col_idx and row[age_col_idx]:
-                    try:
-                        age = float(row[age_col_idx])
-                        if age > 0 and age < 150:  # 合理的年龄范围
-                            age_values.append(age)
-                    except:
-                        pass
-            
-            if age_values:
-                # 计算年龄统计信息
-                min_age = min(age_values)
-                max_age = max(age_values)
-                avg_age = sum(age_values) / len(age_values)
-                
-                report['insights'].append("数据包含年龄信息，已生成年龄统计分析。")
-                report['insights'].append(f"年龄范围: {min_age:.0f} - {max_age:.0f}岁")
-                report['insights'].append(f"平均年龄: {avg_age:.1f}岁")
-                
-                # 生成年龄分布可视化数据（按年龄段分组）
-                # 定义年龄段
-                bins = [0, 18, 30, 40, 50, 60, 100]
-                labels = ['0-18岁', '19-30岁', '31-40岁', '41-50岁', '51-60岁', '60岁以上']
-                age_groups = {label: 0 for label in labels}
-                
-                for age in age_values:
-                    for i in range(len(bins)-1):
-                        if bins[i] < age <= bins[i+1]:
-                            age_groups[labels[i]] += 1
-                            break
-                    if age > bins[-1]:
-                        age_groups[labels[-1]] += 1
-                
-                # 过滤掉数量为0的年龄段
-                age_data = [{'name': label, 'value': count} for label, count in age_groups.items() if count > 0]
-                
-                if age_data:
-                    report['visualization_data'].append({
-                        "type": "pie_chart",
-                        "title": "年龄分布",
-                        "data": age_data
-                    })
-        
-        # 分析数值型数据的统计信息
-        numeric_headers = []
-        for i, header in enumerate(headers):
-            # 尝试识别可能的数值型列
-            if any(keyword in header.lower() for keyword in ['金额', '数量', '价格', '成绩', '分数', 'salary', 'amount', 'price', 'score']):
-                numeric_headers.append((i, header))
-        
-        for col_idx, header in numeric_headers:
-            # 尝试提取数值数据
-            numeric_values = []
-            for row in rows:
-                if len(row) > col_idx and row[col_idx]:
-                    try:
-                        # 处理可能包含百分号或货币符号的值
-                        val = str(row[col_idx]).replace('%', '').replace('￥', '').replace('$', '').replace(',', '')
-                        numeric_values.append(float(val))
-                    except:
-                        continue
-            
-            if len(numeric_values) > 0:
-                # 计算统计信息
-                min_val = min(numeric_values)
-                max_val = max(numeric_values)
-                avg_val = sum(numeric_values) / len(numeric_values)
-                
-                report['insights'].append(f"{header}统计: 最小值={min_val:.2f}, 最大值={max_val:.2f}, 平均值={avg_val:.2f}")
-        
-        # 添加一些通用的洞察
-        if len(rows) > 100:
-            report['insights'].append("数据量较大（超过100条记录），建议使用数据透视表进行深入分析。")
-        elif len(rows) < 10:
-            report['anomalies'].append("数据量较少，可能影响分析结果的可靠性。")
-        
-        # 添加一些基本统计信息
-        report['insights'].append(f"数据字段数量: {len(headers)}")
-        report['insights'].append(f"数据记录数量: {len(rows)}")
-        
-        # 如果没有具体的洞察，添加一些通用信息
-        if not report['insights']:
-            report['insights'].append("数据结构完整，适合进行进一步分析。")
         
         return report
         
     except Exception as e:
-        print(f"生成分析报告时出错: {str(e)}")
+        # 返回一个结构完整的错误报告
         return {
             "status": "error",
-            "message": f"生成分析报告时出错: {str(e)}",
+            "message": f"生成模拟报告时发生错误: {str(e)}",
             "sheet_name": excel_content.get('sheet_name', '未知工作表'),
-            "insights": [],
-            "trends": [],
-            "anomalies": [],
-            "visualization_data": []
+            "summary": "无法生成报告。",
+            "insights": [], "trends": [], "anomalies": [], "visualization_data": []
         }
-
 
 # 添加main函数用于测试
 if __name__ == "__main__":

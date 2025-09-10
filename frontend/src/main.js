@@ -4,6 +4,8 @@ import 'element-plus/dist/index.css';
 import axios from 'axios';
 import App from './App.vue';
 import logger from './api/logger';
+// 【新增】引入 Univer 的样式文件
+import '@univerjs/design/lib/index.css';
 
 // 创建Vue应用实例
 const app = createApp(App);
