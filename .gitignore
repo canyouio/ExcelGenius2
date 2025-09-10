@@ -112,7 +112,7 @@ cython_debug/
 
 # ========= 敏感信息和环境配置 =========
 # 环境变量文件（必须排除，包含敏感信息如API密钥）
-.env
+!.env  # 取消对.env的忽略，允许上传
 .env.local
 .env.development.local
 .env.test.local

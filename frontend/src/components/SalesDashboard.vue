@@ -839,7 +839,7 @@ export default {
        abels: chartData.data.map(item => item[chartData.x_axis]),
         datasets: [{
         label: chartData.title,
-        data: values,
+        data:dataValues ,
         backgroundColor: [
           'rgba(59, 130, 246, 0.8)',
           'rgba(16, 185, 129, 0.8)',
